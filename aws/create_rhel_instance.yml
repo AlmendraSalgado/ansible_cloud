@@ -1,0 +1,50 @@
+---
+# Create (or reuse) a RHEL EC2 instance and print how to connect to it.
+# Details are recorded in instances/aws.yml.
+#
+#   ansible-playbook aws/create_rhel_instance.yml
+#   ansible-playbook aws/create_rhel_instance.yml -e instance_name=web01 -e rhel_version=10 -e aws_region=us-east-1
+#
+- name: Create a RHEL instance in AWS EC2
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - vars/defaults.yml
+    - vars/rhel.yml
+
+  tasks:
+    - name: Make sure the EC2 key pair exists
+      ansible.builtin.include_tasks: tasks/ensure_key_pair.yml
+      when: manage_key_pair | bool
+
+    - name: Launch the instance
+      ansible.builtin.include_tasks: tasks/launch_instance.yml
+
+    - name: Record the instance
+      ansible.builtin.include_tasks: tasks/record_instance.yml
+      vars:
+        record_state: present
+        record_name: "{{ instance_name }}"
+        record_data:
+          os: rhel
+          instance_id: "{{ instance_id }}"
+          region: "{{ aws_region }}"
+          instance_type: "{{ instance_type }}"
+          ami_id: "{{ selected_ami }}"
+          public_ip: "{{ public_ip }}"
+          public_dns: "{{ public_dns }}"
+          private_ip: "{{ private_ip }}"
+          subnet_id: "{{ target_subnet.subnet_id | default('') }}"
+          ssh_user: "{{ ssh_user }}"
+          ssh_key: "{{ ssh_private_key_file }}"
+          ssh: "ssh -i {{ ssh_private_key_file }} {{ ssh_user }}@{{ public_ip }}"
+
+    - name: Connection details
+      ansible.builtin.debug:
+        msg:
+          - "Instance:  {{ instance_name }} ({{ instance_id }}) in {{ aws_region }}, AMI {{ selected_ami }}"
+          - "SSH:       ssh -i {{ ssh_private_key_file }} {{ ssh_user }}@{{ public_ip }}"
+          - "Recorded:  {{ instances_file | realpath }}"
+          - "Delete:    ansible-playbook aws/delete_instance.yml -e instance_name={{ instance_name }} -e aws_region={{ aws_region }}"

@@ -1,0 +1,51 @@
+---
+# Make sure the EC2 key pair key_name exists in aws_region and matches the local private
+# key at ssh_private_key_file (default ~/.ssh/ec2key.pem), so one key works for every
+# instance in every region.
+#  - local key present, AWS key missing -> import the local public key into this region
+#  - local key missing, AWS key missing -> generate a new RSA key locally, then import it
+#  - local key missing, AWS key present -> fail (AWS never gives the private key back)
+# The private key never leaves the control node.
+
+- name: Check for the local private key
+  ansible.builtin.stat:
+    path: "{{ ssh_private_key_file | expanduser }}"
+  register: local_key
+
+- name: Check for the EC2 key pair {{ key_name }} in {{ aws_region }}
+  amazon.aws.ec2_key_info:
+    region: "{{ aws_region }}"
+    names:
+      - "{{ key_name }}"
+  register: aws_key
+
+- name: Refuse to continue if the key pair exists in AWS but its private key is not here
+  ansible.builtin.assert:
+    that: local_key.stat.exists or aws_key.keypairs | length == 0
+    fail_msg: >-
+      EC2 key pair '{{ key_name }}' exists in {{ aws_region }} but
+      {{ ssh_private_key_file }} is missing. Copy the private key there, or set
+      ssh_private_key_file to where it is.
+    quiet: true
+
+# RSA (not ed25519) so the same key can also decrypt Windows Administrator passwords.
+- name: Generate the private key
+  ansible.builtin.command:
+    cmd: ssh-keygen -q -t rsa -b 4096 -m PEM -N "" -C "{{ key_name }}" -f "{{ ssh_private_key_file | expanduser }}"
+    creates: "{{ ssh_private_key_file | expanduser }}"
+
+- name: Derive the public key
+  ansible.builtin.command:
+    cmd: ssh-keygen -y -f "{{ ssh_private_key_file | expanduser }}"
+  register: public_key
+  changed_when: false
+  when: aws_key.keypairs | length == 0
+
+- name: Import the public key into {{ aws_region }}
+  amazon.aws.ec2_key:
+    region: "{{ aws_region }}"
+    name: "{{ key_name }}"
+    key_material: "{{ public_key.stdout }} {{ key_name }}"
+    force: false
+    tags: "{{ aws_tags | combine({'ManagedBy': 'ansible_cloud'}) }}"
+  when: aws_key.keypairs | length == 0

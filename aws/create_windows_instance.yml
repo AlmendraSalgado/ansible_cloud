@@ -1,0 +1,95 @@
+---
+# Create (or reuse) a Windows Server EC2 instance with WinRM enabled for Ansible.
+# Details are recorded in instances/aws.yml.
+#
+#   ansible-playbook aws/create_windows_instance.yml
+#   ansible-playbook aws/create_windows_instance.yml -e instance_name=win01 -e windows_version=2025 -e windows_admin_password='S3cure-Passw0rd!'
+#
+- name: Create a Windows Server instance in AWS EC2
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - vars/defaults.yml
+    - vars/windows.yml
+
+  tasks:
+    - name: Generate an Administrator password when none is provided
+      ansible.builtin.set_fact:
+        admin_password: >-
+          {{ windows_admin_password
+             | default(lookup('ansible.builtin.password', '/dev/null', length=16, chars=['ascii_letters', 'digits']) ~ 'Aa1-') }}
+      no_log: true
+
+    - name: Check the Administrator password meets Windows complexity rules
+      ansible.builtin.assert:
+        that: admin_password | length >= 12
+        fail_msg: windows_admin_password must be at least 12 characters with upper, lower, digit and symbol.
+        quiet: true
+
+    - name: Make sure the EC2 key pair exists
+      ansible.builtin.include_tasks: tasks/ensure_key_pair.yml
+      when: manage_key_pair | bool
+
+    - name: Launch the instance
+      ansible.builtin.include_tasks: tasks/launch_instance.yml
+      vars:
+        instance_user_data: |
+          <powershell>
+          $ErrorActionPreference = 'Stop'
+          Start-Transcript -Path C:\Windows\Temp\ansible_cloud_userdata.log
+          Set-LocalUser -Name Administrator -Password (ConvertTo-SecureString '{{ admin_password | replace("'", "''") }}' -AsPlainText -Force)
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -UseBasicParsing -Uri '{{ winrm_setup_script_url }}' -OutFile C:\Windows\Temp\ConfigureRemotingForAnsible.ps1
+          powershell.exe -ExecutionPolicy Bypass -File C:\Windows\Temp\ConfigureRemotingForAnsible.ps1
+          Stop-Transcript
+          </powershell>
+
+    - name: Warn that the password was not changed on an existing instance
+      ansible.builtin.debug:
+        msg: >-
+          {{ instance_name }} already existed, so user_data did not run again and the
+          Administrator password is whatever it was set to when it was first created.
+      when: not instance_created | bool
+
+    - name: Record the instance
+      ansible.builtin.include_tasks: tasks/record_instance.yml
+      vars:
+        record_state: present
+        record_name: "{{ instance_name }}"
+        record_no_log: true
+        # The password is only known when this run created the instance (or it was passed in);
+        # otherwise the one already in the file is kept.
+        record_data: >-
+          {{ windows_record | combine({'admin_password': admin_password}
+             if (instance_created | bool or windows_admin_password is defined) else {}) }}
+        windows_record:
+          os: windows
+          instance_id: "{{ instance_id }}"
+          region: "{{ aws_region }}"
+          instance_type: "{{ instance_type }}"
+          ami_id: "{{ selected_ami }}"
+          public_ip: "{{ public_ip }}"
+          public_dns: "{{ public_dns }}"
+          private_ip: "{{ private_ip }}"
+          subnet_id: "{{ target_subnet.subnet_id | default('') }}"
+          admin_user: Administrator
+          rdp: "{{ public_ip }}:3389"
+          winrm: "https://{{ public_ip }}:5986/wsman"
+
+    - name: Save the password for later workflow steps
+      ansible.builtin.set_stats:
+        data:
+          windows_admin_password: "{{ admin_password }}"
+      when: instance_created | bool or windows_admin_password is defined
+      no_log: true
+
+    - name: Connection details
+      ansible.builtin.debug:
+        msg:
+          - "Instance:  {{ instance_name }} ({{ instance_id }}) in {{ aws_region }}, AMI {{ selected_ami }}"
+          - "RDP:       {{ public_ip }}:3389  user Administrator"
+          - "Password:  {{ admin_password if (instance_created | bool and windows_admin_password is not defined) else '(the one you set at creation)' }}"
+          - "Recorded:  {{ instances_file | realpath }}"
+          - "Delete:    ansible-playbook aws/delete_instance.yml -e instance_name={{ instance_name }} -e aws_region={{ aws_region }}"

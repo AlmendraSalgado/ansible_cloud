@@ -1,0 +1,17 @@
+---
+os_family: rhel
+instance_name: rhel-vm1
+instance_type: t2.micro
+root_volume_size: 100
+
+# Latest Red Hat-published (owner 309956199498) pay-as-you-go AMI for this major version.
+# Set ami_id to pin a specific image instead.
+rhel_version: "9"
+ami_owner: "309956199498"
+ami_name_filter: "RHEL-{{ rhel_version }}.*_HVM-*-x86_64-*-Hourly2-GP3"
+
+aws_ingress_ports: [22, 80, 9090]
+connection_port: 22
+
+ssh_user: ec2-user
+

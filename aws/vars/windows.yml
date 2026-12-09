@@ -1,0 +1,23 @@
+---
+os_family: windows
+instance_name: windows-vm1
+# t2.micro works but Windows is painfully slow on it.
+instance_type: t3.medium
+root_volume_size: 50
+
+# Latest Amazon-published Windows Server AMI for this version (2016, 2019, 2022, 2025).
+# Set ami_id to pin a specific image instead.
+windows_version: "2022"
+ami_owner: amazon
+ami_name_filter: "Windows_Server-{{ windows_version }}-English-Full-Base-*"
+
+# 5986 WinRM HTTPS, 5985 WinRM HTTP, 3389 RDP, 8080/8081 app ports.
+aws_ingress_ports: [5986, 5985, 3389, 8080, 8081]
+connection_port: 5986
+
+# Script run at first boot to enable WinRM for Ansible.
+winrm_setup_script_url: https://raw.githubusercontent.com/AlmendraSalgado/ansible_windows/refs/heads/main/ConfigureRemotingForAnsible.ps1
+
+# Administrator password set at first boot. If you leave it unset, a random one is
+# generated and printed at the end of the run (only when the instance is first created).
+# windows_admin_password: "ChangeMe-123!"

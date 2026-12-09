@@ -29,7 +29,7 @@
         var: network
 
     - name: Task to create a firewall
-      gcp_compute_firewall:
+      google.cloud.gcp_compute_firewall:
         name: "{{ gcp_firewall_name }}"
         network: "{{ network }}"
         allowed:

@@ -1,0 +1,36 @@
+---
+# Keep instances_file (default instances/aws.yml, git-ignored) up to date with what this
+# project has created. It is a plain record for humans, not an Ansible inventory.
+#   record_state: present -> add/update record_name, merging record_data into any existing entry
+#   record_state: absent  -> drop record_name
+
+- name: Read the instances file
+  ansible.builtin.slurp:
+    src: "{{ instances_file }}"
+  register: instances_raw
+  failed_when: false
+
+- name: Update the record for {{ record_name }}
+  ansible.builtin.set_fact:
+    instances_db: >-
+      {{ (db | combine({record_name: (db[record_name] | default({})) | combine(record_data)})) if record_state == 'present'
+         else (db | dict2items | rejectattr('key', 'eq', record_name) | items2dict) }}
+  vars:
+    db_raw: "{{ (instances_raw.content | b64decode | from_yaml) if instances_raw.content is defined else {} }}"
+    db: "{{ db_raw if db_raw is mapping else {} }}"
+  no_log: "{{ record_no_log | default(false) }}"
+
+- name: Make sure the instances directory exists
+  ansible.builtin.file:
+    path: "{{ instances_file | dirname }}"
+    state: directory
+    mode: "0700"
+
+- name: Write the instances file
+  ansible.builtin.copy:
+    dest: "{{ instances_file }}"
+    mode: "0600"
+    content: |
+      # Instances created by ansible_cloud in AWS. Generated file, do not edit.
+      {{ instances_db | to_nice_yaml(indent=2) if instances_db | length > 0 else '{}' }}
+  no_log: "{{ record_no_log | default(false) }}"

@@ -1,0 +1,24 @@
+---
+# Defaults shared by every AWS playbook. Override any of them with -e / AAP extra vars.
+aws_region: us-east-2
+# One key pair for every instance. The private key lives at ssh_private_key_file; it is
+# imported into any region that doesn't have key_name yet (or generated if missing).
+key_name: ec2key
+ssh_private_key_file: "~/.ssh/{{ key_name }}.pem"
+manage_key_pair: true
+
+# Networking. By default the instance goes into a public subnet of the lab sandbox VPC
+# (the VPC whose Name tag matches aws_vpc_name_filter, e.g. <guid>.sandboxNNNN.opentlc.com).
+# Set vpc_subnet_id to use a specific subnet instead.
+aws_vpc_name_filter: "*.opentlc.com"
+# vpc_subnet_id: subnet-xxxxxxxx
+
+# CIDR allowed to reach the instance ports. Narrow this to your IP (e.g. 1.2.3.4/32) when you can.
+aws_ingress_cidr: 0.0.0.0/0
+
+# Extra tags added to the instance and its security group.
+aws_tags: {}
+
+# Plain record (not an inventory) of the instances created, kept up to date by the
+# create/delete playbooks. Git-ignored; may contain Windows passwords.
+instances_file: "{{ playbook_dir }}/../instances/aws.yml"

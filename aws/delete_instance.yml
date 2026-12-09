@@ -1,0 +1,64 @@
+---
+# Terminate an EC2 instance and its security group, and drop it from instances/aws.yml.
+#
+#   ansible-playbook aws/delete_instance.yml -e instance_name=rhel-vm1
+#   ansible-playbook aws/delete_instance.yml -e instance_id=i-0123456789abcdef0
+#
+- name: Delete an instance in AWS EC2
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - vars/defaults.yml
+
+  tasks:
+    - name: Require instance_name or instance_id
+      ansible.builtin.assert:
+        that: instance_name is defined or instance_id is defined
+        fail_msg: Pass -e instance_name=<Name tag> or -e instance_id=<i-...>
+        quiet: true
+
+    - name: Find the instance
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids: "{{ [instance_id] if instance_id is defined else omit }}"
+        filters: >-
+          {{ {'instance-state-name': ['pending', 'running', 'stopping', 'stopped']}
+             | combine({} if instance_id is defined else {'tag:Name': instance_name}) }}
+      register: found
+
+    - name: Resolve the instance name
+      ansible.builtin.set_fact:
+        target_name: >-
+          {{ instance_name | default(
+               (found.instances | map(attribute='tags') | map('default', {}) | first | default({})).Name | default('')) }}
+
+    - name: Terminate the instance
+      amazon.aws.ec2_instance:
+        region: "{{ aws_region }}"
+        state: absent
+        instance_ids: "{{ found.instances | map(attribute='instance_id') | list }}"
+        wait: true
+      when: found.instances | length > 0
+
+    - name: Delete the security group
+      amazon.aws.ec2_security_group:
+        region: "{{ aws_region }}"
+        state: absent
+        group_id: "{{ sg_ids[0] if sg_ids | length > 0 else omit }}"
+        name: "{{ sg_name if sg_ids | length == 0 else omit }}"
+      vars:
+        sg_name: "{{ aws_security_group_name | default(target_name ~ '-sg') }}"
+        sg_ids: >-
+          {{ found.instances | map(attribute='security_groups') | flatten
+             | selectattr('group_name', 'eq', sg_name) | map(attribute='group_id') | unique | list }}
+      when: aws_security_group_name is defined or target_name | length > 0
+
+    - name: Remove the instance from the instances file
+      ansible.builtin.include_tasks: tasks/record_instance.yml
+      vars:
+        record_state: absent
+        record_name: "{{ target_name }}"
+        record_no_log: true
+      when: target_name | length > 0

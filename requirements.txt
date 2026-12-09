@@ -1,0 +1,6 @@
+# Python libraries needed on the control node (or in the execution environment)
+boto3>=1.28.0
+botocore>=1.31.0
+pywinrm>=0.4.3
+google-auth
+requests
