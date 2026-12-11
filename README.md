@@ -7,12 +7,16 @@ aws/
   create_rhel_instance.yml      # RHEL (latest RHEL 9 by default), SSH ready
   create_windows_instance.yml   # Windows Server (2022 by default), WinRM + RDP ready
   delete_instance.yml           # terminate instance + its security group
+  create_security_groups.yml    # create/update security groups from vars/security_groups.yml
+  associate_elastic_ip.yml      # attach (or remove) an Elastic IP on an existing instance
   tasks/launch_instance.yml     # shared launch logic
   tasks/ensure_key_pair.yml     # make sure ec2key exists in the region
   tasks/record_instance.yml     # keep instances/aws.yml up to date
+  tasks/select_network.yml      # VPC/subnet lookup used by create_security_groups.yml
   vars/defaults.yml             # region, key pair, networking, tags, instances file
   vars/rhel.yml                 # RHEL profile (instance type, disk, ports, AMI filter)
   vars/windows.yml              # Windows profile
+  vars/security_groups.yml      # security groups and their inbound ports (incl. AAP 2.4)
 gcp/
   create_rhel_instance.yml
   delete_instance.yml
@@ -58,7 +62,8 @@ ansible-playbook aws/delete_instance.yml -e instance_name=windows-vm1
 Create playbooks are idempotent on `instance_name`: running them again reuses the existing
 instance instead of launching another one.
 
-This project only creates and deletes instances; it has no inventory. Every instance created is
+This project creates and deletes instances (plus standalone security groups and Elastic IPs);
+it has no inventory. Every instance created is
 recorded in `instances/aws.yml` (IP, instance ID, region, SSH command, or RDP/WinRM details and the
 Administrator password for Windows), and the delete playbook removes its entry. To configure the
 instances, use the other projects: **ansible_linux** for RHEL and **ansible_windows** for Windows.
@@ -150,6 +155,123 @@ ansible-playbook aws/create_windows_instance.yml \
 Windows takes 5–10 minutes before WinRM answers on 5986; the playbook waits for it. The
 first-boot log is at `C:\Windows\Temp\ansible_cloud_userdata.log`.
 
+## Security groups
+
+`aws/create_security_groups.yml` creates or updates the security groups listed in
+`aws/vars/security_groups.yml`. That one file holds all the groups (`aap24-sg` for Ansible
+Automation Platform 2.4, plus commented-out `web-sg`/`app-sg` examples). Comment groups in or out
+to choose which ones the playbook manages, and edit their ports there. The rules in AWS are replaced
+with what the file lists, so ports you remove are closed (set `purge_rules: false` on a group to
+only add rules). Commenting a group out leaves it in AWS as it is; set `state: absent` to delete
+it. Outbound traffic is left as AWS creates it (all allowed). The groups go into the same VPC the
+create playbooks use (see Networking), or pass `-e vpc_id=vpc-...`.
+
+```yaml
+security_groups:
+  - name: web-sg
+    description: Web servers
+    ingress:
+      - ports: [22]
+        cidr: 203.0.113.10/32        # default: aws_ingress_cidr (0.0.0.0/0)
+      - ports: [80, 443]
+  - name: app-sg
+    ingress:
+      - ports: ["8000-8100"]         # quote ranges
+      - ports: [53]
+        proto: udp                   # tcp (default), udp, icmp, all
+      - ports: [5432]
+        group: web-sg                # from another group instead of a CIDR (list that group first)
+  - name: old-sg
+    state: absent                    # delete the group
+```
+
+```bash
+ansible-playbook aws/create_security_groups.yml
+ansible-playbook aws/create_security_groups.yml -e aws_region=us-east-1
+```
+
+AWS can't change a group's `description` after the group exists, so a changed description has no
+effect. The playbook prints the group IDs and publishes them as `security_group_ids` (name → ID)
+with `set_stats`. The create playbooks keep using their own `<instance_name>-sg` group, and
+`delete_instance.yml` doesn't touch the groups made here.
+
+### Attaching the groups to an instance
+
+Pass `instance_id` (for example from `instances/aws.yml`) or `instance_name`. The groups are then
+created in that instance's VPC and added to it:
+
+```bash
+# Add every group enabled in the file (except state: absent ones)
+ansible-playbook aws/create_security_groups.yml -e instance_id=i-0123456789abcdef0
+
+# Add only some of them
+ansible-playbook aws/create_security_groups.yml -e instance_name=rhel-vm1 -e attach_security_groups=web-sg
+ansible-playbook aws/create_security_groups.yml -e instance_name=rhel-vm1 -e '{"attach_security_groups": ["web-sg", "app-sg"]}'
+```
+
+- Groups are only added. Groups the instance already has, such as its `<instance_name>-sg`, stay.
+  Running it again changes nothing. To take a group off, use the EC2 console (Actions → Security →
+  Change security groups).
+- The groups are set on the instance's primary network interface.
+- AWS allows 5 security groups per network interface by default.
+- A group attached to an instance can't be deleted with `state: absent` until it's taken off.
+
+### Ansible Automation Platform 2.4
+
+The `aap24-sg` group in `aws/vars/security_groups.yml` (enabled by default) has the ports from the AAP 2.4 Planning Guide
+([Network ports and protocols](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.4/html/red_hat_ansible_automation_platform_planning_guide/ref-network-ports-protocols_planning))
+and the [Hardening Guide](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.4/html-single/red_hat_ansible_automation_platform_hardening_guide/index):
+
+| Port | Service | Open to |
+|---|---|---|
+| 22/tcp | SSH (installer, administration) | `aws_ingress_cidr` |
+| 80, 443/tcp | Controller, private automation hub, EDA UI/API | `aws_ingress_cidr` |
+| 27199/tcp | Receptor mesh (controller, execution and hop nodes) | members of `aap24-sg` only |
+| 5432/tcp | PostgreSQL (controller, hub and EDA to the database) | members of `aap24-sg` only |
+
+```bash
+ansible-playbook aws/create_security_groups.yml -e instance_name=aap24 \
+  -e aws_ingress_cidr=$(curl -s ifconfig.me)/32
+```
+
+Put every AAP node (controller, hub, EDA, database, execution and hop nodes) in `aap24-sg` so they
+can reach each other on 27199 and 5432. The ports are the RPM installer defaults
+(`nginx_https_port`, `receptor_listener_port`, `pg_port`). If you changed them in the installer
+inventory, change them in the file too. The containerized installer uses different ports, so it
+would need its own group.
+
+## Elastic IPs
+
+The public IP an instance gets at launch changes whenever the instance stops and starts.
+`aws/associate_elastic_ip.yml` gives an existing instance a fixed one. Find the instance by ID (for
+example the `instance_id` in `instances/aws.yml`) or by Name tag:
+
+```bash
+# Allocate a new Elastic IP and associate it
+ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-0123456789abcdef0
+ansible-playbook aws/associate_elastic_ip.yml -e instance_name=rhel-vm1
+
+# Use an Elastic IP you already allocated
+ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-... -e elastic_ip=203.0.113.25
+
+# Remove it (and release it if this playbook allocated it)
+ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-... -e eip_state=absent
+```
+
+- Running it again on an instance that already has an Elastic IP changes nothing. If you pass a
+  different `elastic_ip`, it fails; remove the current one first.
+- If the instance was created by this project, its entry in `instances/aws.yml` gets the new
+  `public_ip`, `ssh`/`rdp`/`winrm` strings, `elastic_ip` and `eip_allocation_id`.
+- Elastic IPs this playbook allocates are tagged `ManagedBy: ansible_cloud` and
+  `Name: <instance>-eip`. Only those are released by `eip_state=absent`. One passed in with
+  `elastic_ip` is just disassociated, so it stays in your account.
+- After removal, AWS gives the instance a new automatic public IP (if its subnet assigns them).
+- **Elastic IPs cost money while allocated, and `delete_instance.yml` doesn't release them.** Run
+  this playbook with `-e eip_state=absent` before deleting the instance. Otherwise the address
+  stays allocated, and you have to release it in the console or with
+  `aws ec2 release-address --allocation-id eipalloc-...`.
+- Published with `set_stats`: `instance_id`, `public_ip`, `elastic_ip`, `eip_allocation_id`.
+
 ## Troubleshooting
 
 - **`InvalidClientTokenId`**: the AWS credentials expired; refresh them (`aws configure --profile ...`).
@@ -166,6 +288,7 @@ first-boot log is at `C:\Windows\Temp\ansible_cloud_userdata.log`.
 
 In AAP, `instances/aws.yml` is lost when the job finishes; use the `set_stats` data below instead.
 Point job templates at `aws/create_rhel_instance.yml`, `aws/create_windows_instance.yml`,
-`aws/delete_instance.yml`, `gcp/create_rhel_instance.yml` and `gcp/delete_instance.yml` with
+`aws/delete_instance.yml`, `aws/create_security_groups.yml`, `aws/associate_elastic_ip.yml`,
+`gcp/create_rhel_instance.yml` and `gcp/delete_instance.yml` with
 inventory `localhost`. Create playbooks publish `instance_name`, `instance_id`, `public_ip`,
 `aws_region` (and `windows_admin_password` for Windows) with `set_stats` for later workflow nodes.

@@ -1,0 +1,162 @@
+---
+# Give an existing EC2 instance (e.g. one made by create_rhel_instance.yml or
+# create_windows_instance.yml) a fixed public IP with an Elastic IP, or take it away again.
+# Updates the instance's entry in instances/aws.yml with the new public IP.
+#
+#   ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-0123456789abcdef0
+#   ansible-playbook aws/associate_elastic_ip.yml -e instance_name=rhel-vm1
+#   ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-... -e elastic_ip=203.0.113.25
+#   ansible-playbook aws/associate_elastic_ip.yml -e instance_id=i-... -e eip_state=absent
+#
+# Elastic IPs are billed while allocated. delete_instance.yml does not release them, so run
+# this with -e eip_state=absent before deleting the instance.
+- name: Associate an Elastic IP with an EC2 instance
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - vars/defaults.yml
+
+  vars:
+    # present: allocate a new EIP (or use elastic_ip) and associate it.
+    # absent:  disassociate it; release it too if this playbook allocated it.
+    eip_state: present
+    # elastic_ip: 203.0.113.25   # use an EIP you already allocated instead of a new one
+
+  tasks:
+    - name: Check the input
+      ansible.builtin.assert:
+        that:
+          - instance_id is defined or instance_name is defined
+          - eip_state in ['present', 'absent']
+        fail_msg: Pass -e instance_id=<i-...> or -e instance_name=<Name tag>; eip_state must be present or absent.
+        quiet: true
+
+    - name: Find the instance
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        filters: >-
+          {{ {'instance-state-name': ['pending', 'running', 'stopping', 'stopped']}
+             | combine({'instance-id': instance_id} if instance_id is defined else {'tag:Name': instance_name}) }}
+      register: found
+
+    - name: Make sure exactly one instance matched
+      ansible.builtin.assert:
+        that: found.instances | length == 1
+        fail_msg: >-
+          Expected one instance matching {{ instance_id | default(instance_name) }} in {{ aws_region }},
+          found {{ found.instances | length }}. Check aws_region, or use instance_id.
+        quiet: true
+
+    - name: Set instance facts
+      ansible.builtin.set_fact:
+        target: "{{ found.instances[0] }}"
+        target_id: "{{ found.instances[0].instance_id }}"
+        target_name: "{{ found.instances[0].tags.Name | default('') }}"
+
+    - name: Look up an Elastic IP already on the instance
+      amazon.aws.ec2_eip_info:
+        region: "{{ aws_region }}"
+        filters:
+          instance-id: "{{ target_id }}"
+      register: current_eip
+
+    - name: Refuse to replace a different Elastic IP already on the instance
+      ansible.builtin.assert:
+        that: >-
+          current_eip.addresses | length == 0 or elastic_ip is not defined
+          or current_eip.addresses[0].public_ip == elastic_ip
+        fail_msg: >-
+          {{ target_id }} already has Elastic IP {{ current_eip.addresses[0].public_ip | default('') }}.
+          Run with -e eip_state=absent first to remove it.
+        quiet: true
+      when: eip_state == 'present'
+
+    # Tags are only set on EIPs this playbook allocates, so one you pass in with elastic_ip is
+    # never released by eip_state=absent.
+    - name: Associate the Elastic IP
+      amazon.aws.ec2_eip:
+        region: "{{ aws_region }}"
+        device_id: "{{ target_id }}"
+        public_ip: "{{ elastic_ip | default(omit) }}"
+        in_vpc: true
+        state: present
+        tags: >-
+          {{ omit if elastic_ip is defined
+             else aws_tags | combine({'Name': (target_name or target_id) ~ '-eip', 'ManagedBy': 'ansible_cloud'}) }}
+        purge_tags: false
+      register: eip_added
+      when:
+        - eip_state == 'present'
+        - current_eip.addresses | length == 0
+
+    - name: Disassociate (and release if allocated here) the Elastic IP
+      amazon.aws.ec2_eip:
+        region: "{{ aws_region }}"
+        device_id: "{{ target_id }}"
+        public_ip: "{{ current_eip.addresses[0].public_ip }}"
+        in_vpc: true
+        state: absent
+        release_on_disassociation: "{{ (current_eip.addresses[0].tags | default({})).ManagedBy | default('') == 'ansible_cloud' }}"
+      register: eip_removed
+      when:
+        - eip_state == 'absent'
+        - current_eip.addresses | length > 0
+
+    - name: Get the instance's current addresses
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids:
+          - "{{ target_id }}"
+      register: refreshed
+
+    - name: Set address facts
+      ansible.builtin.set_fact:
+        public_ip: "{{ refreshed.instances[0].public_ip_address | default('') }}"
+        public_dns: "{{ refreshed.instances[0].public_dns_name | default('') }}"
+        elastic_ip_now: >-
+          {{ '' if eip_state == 'absent'
+             else (eip_added.public_ip | default(current_eip.addresses[0].public_ip | default(''))) }}
+        allocation_id_now: >-
+          {{ '' if eip_state == 'absent'
+             else (eip_added.allocation_id | default(current_eip.addresses[0].allocation_id | default(''))) }}
+
+    # Only instances created by this project are in the instances file.
+    - name: Update the instance in the instances file
+      ansible.builtin.include_tasks: tasks/record_instance.yml
+      vars:
+        record_state: present
+        record_name: "{{ target_name }}"
+        record_no_log: true
+        record_os: "{{ target.tags.OS | default('') }}"
+        record_data: >-
+          {{ {'public_ip': public_ip, 'public_dns': public_dns,
+              'elastic_ip': elastic_ip_now, 'eip_allocation_id': allocation_id_now}
+             | combine({'ssh': 'ssh -i ' ~ ssh_private_key_file ~ ' ' ~ (ssh_user | default('ec2-user')) ~ '@' ~ public_ip}
+                       if record_os == 'rhel' else {})
+             | combine({'rdp': public_ip ~ ':3389', 'winrm': 'https://' ~ public_ip ~ ':5986/wsman'}
+                       if record_os == 'windows' else {}) }}
+      when:
+        - target_name | length > 0
+        - (target.tags.ManagedBy | default('')) == 'ansible_cloud'
+
+    - name: Save the addresses for later workflow steps
+      ansible.builtin.set_stats:
+        data:
+          instance_id: "{{ target_id }}"
+          public_ip: "{{ public_ip }}"
+          elastic_ip: "{{ elastic_ip_now }}"
+          eip_allocation_id: "{{ allocation_id_now }}"
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "Instance:   {{ target_name or '(no Name tag)' }} ({{ target_id }}) in {{ aws_region }}"
+          - "Elastic IP: {{ (elastic_ip_now ~ ' (' ~ allocation_id_now ~ ')') if elastic_ip_now | length > 0 else 'none' }}"
+          - "Public IP:  {{ public_ip or 'none' }}"
+          - >-
+            {{ 'Released:   ' ~ current_eip.addresses[0].public_ip
+               if (eip_removed.released | default(false))
+               else ('Kept:       ' ~ current_eip.addresses[0].public_ip ~ ' is still allocated in your account (not created here)'
+                     if (eip_removed.disassociated | default(false)) else '') }}

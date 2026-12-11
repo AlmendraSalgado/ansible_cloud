@@ -1,0 +1,133 @@
+---
+# Create or update the security groups enabled (not commented out) in aws/vars/security_groups.yml
+# (inbound ports come from that file). They go into the same VPC the create_*_instance playbooks use.
+# If instance_id or instance_name is given, the groups are created in that instance's VPC and
+# added to the instance (its existing groups are kept).
+#
+#   ansible-playbook aws/create_security_groups.yml
+#   ansible-playbook aws/create_security_groups.yml -e aws_region=us-east-1
+#   ansible-playbook aws/create_security_groups.yml -e instance_id=i-0123456789abcdef0
+#   ansible-playbook aws/create_security_groups.yml -e instance_name=rhel-vm1 -e '{"attach_security_groups": ["web-sg"]}'
+#
+- name: Manage security groups in AWS EC2
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - vars/defaults.yml
+    - vars/security_groups.yml
+
+  tasks:
+    - name: Check the security group definitions
+      ansible.builtin.assert:
+        that:
+          - security_groups is sequence
+          - security_groups | rejectattr('name', 'defined') | list | length == 0
+        fail_msg: security_groups must be a list and every entry needs a name.
+        quiet: true
+
+    - name: Find the instance to attach the groups to
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        filters: >-
+          {{ {'instance-state-name': ['pending', 'running', 'stopping', 'stopped']}
+             | combine({'instance-id': instance_id} if instance_id is defined else {'tag:Name': instance_name}) }}
+      register: found
+      when: instance_id is defined or instance_name is defined
+
+    - name: Check the instance and the groups to attach
+      ansible.builtin.assert:
+        that:
+          - found.instances | length == 1
+          - vpc_id is not defined or vpc_id == found.instances[0].vpc_id
+          - attach_names | difference(present_names) | length == 0
+        fail_msg: >-
+          Expected one instance matching {{ instance_id | default(instance_name | default('')) }} in {{ aws_region }}
+          (found {{ found.instances | default([]) | length }}), in the same VPC as vpc_id if given, and
+          attach_security_groups ({{ attach_names | join(', ') }}) must only name groups in the file with state present.
+        quiet: true
+      when: found is not skipped
+
+    - name: Use the instance's VPC
+      ansible.builtin.set_fact:
+        target_instance: "{{ found.instances[0] }}"
+        vpc_id: "{{ found.instances[0].vpc_id }}"
+      when: found is not skipped
+
+    - name: Select the subnet and VPC
+      ansible.builtin.include_tasks: tasks/select_network.yml
+      when: vpc_id is not defined
+
+    # Groups are processed in order, so a group referenced by another (ingress[].group) must be
+    # listed first.
+    - name: Manage security group {{ item.name }}
+      amazon.aws.ec2_security_group:
+        name: "{{ item.name }}"
+        description: "{{ item.description | default(item.name ~ ', managed by ansible_cloud') }}"
+        region: "{{ aws_region }}"
+        vpc_id: "{{ vpc_id | default(target_subnet.vpc_id | default(omit)) }}"
+        state: "{{ item.state | default('present') }}"
+        purge_rules: "{{ item.purge_rules | default(true) | bool }}"
+        purge_rules_egress: false
+        rules: >-
+          [{% for rule in item.ingress | default([]) %}
+          {{ {'proto': rule.proto | default('tcp') | string}
+             | combine({'ports': rule.ports} if rule.ports is defined else {})
+             | combine({'group_name': rule.group} if rule.group is defined
+                       else {'cidr_ip': rule.cidr | default(aws_ingress_cidr)})
+             | combine({'rule_desc': rule.description} if rule.description is defined else {}) }},
+          {% endfor %}]
+        tags: "{{ aws_tags | combine(item.tags | default({})) | combine({'ManagedBy': 'ansible_cloud'}) }}"
+      loop: "{{ security_groups }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.state | default('present') }})"
+      register: sg_results
+
+    - name: Collect the resulting security groups
+      ansible.builtin.set_fact:
+        security_group_ids: >-
+          {{ dict(created | map(attribute='item.name') | zip(created | map(attribute='group_id'))) }}
+      vars:
+        created: "{{ sg_results.results | selectattr('group_id', 'defined') | list }}"
+
+    # Additive: groups already on the instance stay (e.g. <instance_name>-sg from the create playbooks).
+    # Groups are set on the primary network interface, which is what EC2 shows as the instance's groups.
+    - name: Add the security groups to {{ target_instance.instance_id | default('') }}
+      amazon.aws.ec2_eni:
+        region: "{{ aws_region }}"
+        eni_id: "{{ primary_eni.network_interface_id }}"
+        security_groups: >-
+          {{ primary_eni.groups | map(attribute='group_id')
+             | union(attach_names | map('extract', security_group_ids)) | list }}
+      vars:
+        primary_eni: >-
+          {{ target_instance.network_interfaces | selectattr('attachment.device_index', 'eq', 0) | first }}
+      register: attach_result
+      when:
+        - target_instance is defined
+        - attach_names | length > 0
+
+    - name: Save security group IDs for later workflow steps
+      ansible.builtin.set_stats:
+        data:
+          security_group_ids: "{{ security_group_ids }}"
+
+    - name: Security groups
+      ansible.builtin.debug:
+        msg: >-
+          {{ {'security_group_ids': security_group_ids}
+             | combine({'instance': target_instance.instance_id ~ ' (' ~ (target_instance.tags.Name | default('no Name tag')) ~ ')',
+                        'attached': attach_names,
+                        'changed': attach_result.changed | default(false)}
+                       if target_instance is defined else {}) }}
+
+  vars:
+    present_names: >-
+      [{% for g in security_groups if g.state | default('present') != 'absent' %}"{{ g.name }}",{% endfor %}]
+    # Groups to add to the instance: attach_security_groups (list, or comma-separated string),
+    # default every group in the file that isn't absent.
+    attach_names: >-
+      {{ (attach_security_groups.split(',') | map('trim') | select | list
+          if attach_security_groups is string else attach_security_groups)
+         if attach_security_groups is defined else present_names }}

@@ -1,0 +1,66 @@
+---
+# Security groups managed by aws/create_security_groups.yml. Comment groups in or out to choose
+# which ones are created (and attached, when instance_id/instance_name is given), then run:
+#
+#   ansible-playbook aws/create_security_groups.yml
+#   ansible-playbook aws/create_security_groups.yml -e instance_name=aap24 -e aws_ingress_cidr=$(curl -s ifconfig.me)/32
+#
+# The inbound rules in AWS are replaced with exactly what is listed here (ports you remove are
+# closed), unless a group sets purge_rules: false. Commenting a group out does not delete it from
+# AWS; set state: absent for that.
+#
+# Each group:
+#   name:         security group name (unique per VPC)
+#   description:  optional; AWS cannot change it after the group is created
+#   state:        present (default) or absent to delete the group
+#   purge_rules:  true (default) removes inbound rules not listed here
+#   tags:         optional extra tags (aws_tags from defaults.yml are always added)
+#   ingress:      inbound rules, each with:
+#     ports:        list of ports and/or ranges, e.g. [22, 443, "8000-8100"] (quote ranges)
+#     proto:        tcp (default), udp, icmp, or all (with all, leave ports out)
+#     cidr:         source CIDR or list of CIDRs; default aws_ingress_cidr (0.0.0.0/0)
+#     group:        source security group name instead of cidr (it must exist or be listed above it)
+#     description:  optional rule description
+#
+# Outbound traffic is left as AWS creates it (all allowed).
+
+security_groups:
+
+  # --- Ansible Automation Platform 2.4 (RPM installer) -----------------------------------------
+  # Ports from the AAP 2.4 Planning Guide, chapter 5 "Network ports and protocols"; node-to-node
+  # ports restricted to the group itself as the AAP 2.4 Hardening Guide recommends. Put every AAP
+  # node (controller, hub, EDA, database, execution/hop nodes) in this group. Installer defaults;
+  # change them if you changed nginx_https_port, receptor_listener_port or pg_port.
+  - name: aap24-sg
+    description: Ansible Automation Platform 2.4, managed by ansible_cloud
+    ingress:
+      - ports: [22]
+        description: SSH - installer node and administrators to all AAP nodes
+      - ports: [80, 443]
+        description: HTTP/HTTPS - controller, private automation hub and EDA UI/API
+      # - ports: [27199]
+      #   group: aap24-sg
+      #   description: Receptor mesh - controller, execution and hop nodes
+      - ports: [5432]
+        group: aap24-sg
+        description: PostgreSQL - controller, hub and EDA to the database
+
+  # --- Web servers (example) ---------------------------------------------------------------------
+  # - name: web-sg
+  #   description: Web servers, managed by ansible_cloud
+  #   ingress:
+  #     - ports: [22]
+  #       description: SSH
+  #     - ports: [80, 443]
+  #       description: HTTP/HTTPS
+
+  # --- Application servers (example; references web-sg, so enable web-sg too) -------------------
+  # - name: app-sg
+  #   description: Application servers, managed by ansible_cloud
+  #   ingress:
+  #     - ports: [22, 9090]
+  #     - ports: ["8000-8100"]
+  #       description: App port range
+  #     - ports: [5432]
+  #       group: web-sg
+  #       description: PostgreSQL from web servers only
